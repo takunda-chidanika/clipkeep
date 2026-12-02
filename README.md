@@ -25,6 +25,8 @@ background program.
 
 Then paste as usual: `Ctrl+V`, or `Ctrl+Shift+V` in a terminal.
 
+Drag any edge of the window to resize it. The size is remembered.
+
 **Screenshots:** press `PrtSc`, select an area, capture - exactly as normal -
 then paste.
 

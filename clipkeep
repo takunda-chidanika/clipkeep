@@ -40,7 +40,7 @@ gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 APP_NAME = "clipkeep"
-APP_ID = "com.github.takunda_chidanika.clipkeep"
+APP_ID = os.environ.get("CLIPKEEP_APP_ID", "com.github.takunda_chidanika.clipkeep")
 MAX_ITEMS = 10
 MAX_TEXT_BYTES = 1_000_000
 MAX_IMAGE_BYTES = 20_000_000
@@ -51,6 +51,9 @@ DEFAULT_DIR = os.path.join(
     or os.path.expanduser("~/Pictures"),
     "Screenshots",
 )
+DEFAULT_PICKER_SIZE = (480, 460)
+MIN_PICKER_SIZE = (320, 220)
+SIZE_FILE = os.path.join(GLib.get_user_config_dir(), APP_NAME, "window-size")
 SETTLE_MS = 400  # let the desktop finish writing and do its own copy first
 DEBUG = bool(os.environ.get("CLIPKEEP_DEBUG"))
 
@@ -209,13 +212,30 @@ def copy_once(path, mode):
     loop.run()
 
 
+def load_picker_size():
+    """The size the picker was last resized to (only the size is saved)."""
+    try:
+        with open(SIZE_FILE) as fh:
+            width, height = (int(n) for n in fh.read().split())
+    except (OSError, ValueError):
+        return DEFAULT_PICKER_SIZE
+    return (max(width, MIN_PICKER_SIZE[0]), max(height, MIN_PICKER_SIZE[1]))
+
+
+def save_picker_size(size):
+    try:
+        os.makedirs(os.path.dirname(SIZE_FILE), exist_ok=True)
+        with open(SIZE_FILE, "w") as fh:
+            fh.write(f"{size[0]} {size[1]}\n")
+    except OSError:
+        pass
+
+
 # --------------------------------------------------------------------------
 # Picker window
 # --------------------------------------------------------------------------
 
 CSS = """
-window.clipkeep { border-radius: 12px; }
-.clipkeep-title { font-weight: 600; opacity: 0.7; }
 .clipkeep-index { font-family: monospace; opacity: 0.55; min-width: 1.6em; }
 .clipkeep-hint  { font-size: 0.85em; opacity: 0.6; }
 """
@@ -225,26 +245,29 @@ class Picker(Gtk.Window):
     """A small list of the remembered items. Enter or a digit picks one."""
 
     def __init__(self, app):
+        width, height = app.picker_size
         super().__init__(application=app, title="Clipboard history",
-                         decorated=False, resizable=False, default_width=480)
+                         resizable=True, default_width=width, default_height=height)
         self.app = app
         self.add_css_class("clipkeep")
         self.was_active = False
+        self.set_size_request(*MIN_PICKER_SIZE)
+        # A header bar gives the window edges to drag for resizing and a bar
+        # to drag for moving.
+        self.set_titlebar(Gtk.HeaderBar())
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
                       margin_top=12, margin_bottom=12, margin_start=12, margin_end=12)
         self.set_child(box)
 
-        title = Gtk.Label(label="Clipboard history", xalign=0)
-        title.add_css_class("clipkeep-title")
-        box.append(title)
-
         self.listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.BROWSE)
         self.listbox.add_css_class("boxed-list")
         self.listbox.connect("row-activated", lambda _lb, row: self.pick(row.get_index()))
-        box.append(self.listbox)
+        self.scroller = Gtk.ScrolledWindow(vexpand=True, child=self.listbox)
+        self.scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        box.append(self.scroller)
 
-        self.empty = Gtk.Label(label="Nothing copied yet", margin_top=18, margin_bottom=18)
+        self.empty = Gtk.Label(label="Nothing copied yet", vexpand=True)
         self.empty.add_css_class("dim-label")
         box.append(self.empty)
 
@@ -252,6 +275,7 @@ class Picker(Gtk.Window):
         hint = Gtk.Label(label="Enter or 1-9, 0: copy    Del: remove    Esc: close",
                          xalign=0, hexpand=True)
         hint.add_css_class("clipkeep-hint")
+        hint.set_ellipsize(Pango.EllipsizeMode.END)
         footer.append(hint)
         clear = Gtk.Button(label="Clear all")
         clear.connect("clicked", self.on_clear)
@@ -271,7 +295,7 @@ class Picker(Gtk.Window):
         items = self.app.history.items
         for n, item in enumerate(items):
             self.listbox.append(self.make_row(n, item))
-        self.listbox.set_visible(bool(items))
+        self.scroller.set_visible(bool(items))
         self.empty.set_visible(not items)
         first = self.listbox.get_row_at_index(0)
         if first is not None:
@@ -299,8 +323,9 @@ class Picker(Gtk.Window):
             label = Gtk.Label(label=caption, xalign=0, hexpand=True)
         else:
             label = Gtk.Label(label=item.preview(200), xalign=0, hexpand=True)
+        # Ellipsized and free to grow, so a wider window shows more of each item.
         label.set_ellipsize(Pango.EllipsizeMode.END)
-        label.set_max_width_chars(52)
+        label.set_width_chars(10)
         row.append(label)
         return row
 
@@ -343,7 +368,14 @@ class Picker(Gtk.Window):
         if self.is_active():
             self.was_active = True
         elif self.was_active:
-            self.close()  # clicked elsewhere
+            # Clicked elsewhere. Checked again after a moment so a brief
+            # focus blip while dragging an edge does not close the window.
+            GLib.timeout_add(250, self.close_if_inactive)
+
+    def close_if_inactive(self):
+        if not self.is_active():
+            self.close()
+        return False
 
     def present_focused(self):
         """Show the window and ask for keyboard focus. A window opened by a
@@ -399,6 +431,7 @@ class Clipkeep(Gtk.Application):
         self.clipboard = None
         self.monitor = None
         self.picker = None
+        self.picker_size = load_picker_size()
         self.mode = "both"
         self.quiet = False
         self.pending = {}   # screenshot path -> attempts left
@@ -471,6 +504,10 @@ class Clipkeep(Gtk.Application):
         self.picker.present_focused()
 
     def on_picker_closed(self, window):
+        size = (window.get_width(), window.get_height())
+        if size[0] > 0 and size[1] > 0 and size != self.picker_size:
+            self.picker_size = size
+            save_picker_size(size)
         if self.picker is window:
             self.picker = None
         return False
