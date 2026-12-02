@@ -1,57 +1,84 @@
-# snap-paste
+# clipkeep
 
-Take a screenshot on Ubuntu and paste it straight into a terminal.
+Clipboard history and pasteable screenshots for Ubuntu.
 
-A terminal can only paste text, so a copied image has nowhere to go. snap-paste
-watches the screenshots folder and, each time a screenshot is saved, puts two
-things on the clipboard at once:
+Ubuntu forgets what you copied the moment you copy something else, and a
+screenshot cannot be pasted into a terminal. clipkeep fixes both with one small
+background program.
 
-- the **file path** as text - what a terminal gets
-- the **image** itself - what a browser, chat app or editor gets
+- **Clipboard history** - remembers the last **10** things you copied, text and
+  images. Press `Ctrl+Alt+V` to pick an older one.
+- **Pasteable screenshots** - every screenshot you take lands on the clipboard
+  as both an image and its file path, so it pastes into a terminal as a path
+  and into a browser or chat app as a picture.
 
 ## Use
 
-1. Press `PrtSc`, select an area, capture - exactly as normal.
-2. Paste. `Ctrl+Shift+V` in a terminal gives the path; `Ctrl+V` elsewhere gives the image.
+**History:** press `Ctrl+Alt+V`.
 
-Other commands:
+| Key | Does |
+|---|---|
+| `Up` / `Down`, `Enter` | choose an item and copy it |
+| `1`-`9`, `0` | copy that item straight away (`0` is the tenth) |
+| `Del` | remove the selected item |
+| `Esc` | close |
+
+Then paste as usual: `Ctrl+V`, or `Ctrl+Shift+V` in a terminal.
+
+**Screenshots:** press `PrtSc`, select an area, capture - exactly as normal -
+then paste.
+
+From a terminal:
 
 ```
-snap-paste --last                # put the most recent screenshot back on the clipboard
-snap-paste picture.png           # put any image on the clipboard
-snap-paste --watch --mode path   # watch, but copy the path only (or: image)
+clipkeep --list       # print the history
+clipkeep --pick 3     # put item 3 back on the clipboard
+clipkeep --clear      # forget everything
+clipkeep --last       # copy the most recent screenshot again
+clipkeep picture.png  # copy any image file
 ```
 
 ## Install
 
 ```
-./install.sh               # adds the command, starts it now and at every login
+./install.sh               # command, start at login, Ctrl+Alt+V shortcut
 ./install.sh --uninstall
 ```
 
 Needs only what Ubuntu 24.04 ships: Python 3 with GTK 4 bindings.
 
+## Privacy
+
+History is kept **in memory only**. Nothing you copy is written to disk, and
+the history is gone when you log out.
+
+Anything you copy is remembered until ten newer items push it out, and that
+includes passwords. After copying something sensitive, press `Del` on it in the
+picker or run `clipkeep --clear`.
+
 ## How it works
 
-- A `Gio.FileMonitor` watches `~/Pictures/Screenshots`. A new file is copied once
-  it is complete (a PNG must end with its `IEND` chunk), so half-written files
-  are never picked up.
-- The clipboard holds one offer with several formats (`image/png`, `text/plain`).
-  The pasting app picks the one it understands.
-- On Wayland a background program may not set the clipboard, so snap-paste talks
-  to the clipboard through XWayland, which allows it, and GNOME mirrors it to
+- One background process (a single-instance `Gtk.Application`). Running
+  `clipkeep` again hands the request to that process, which is how the shortcut
+  opens the picker instantly.
+- It listens for clipboard changes and reads each new item: text if there is
+  any, otherwise a PNG image. Copying something already in the list moves it to
+  the top instead of adding a duplicate.
+- A `Gio.FileMonitor` watches `~/Pictures/Screenshots`. A new file is copied
+  once it is complete (a PNG must end with its `IEND` chunk), so half-written
+  files are never picked up.
+- On Wayland a background program may not use the clipboard, so clipkeep talks
+  to it through XWayland, which allows it, and GNOME mirrors it to and from
   Wayland apps.
-- Nothing is kept by a clipboard manager: the watcher itself serves the data,
-  and simply loses the clipboard when you copy something else.
 
-## Why not capture the screen itself?
+## Tests
 
-GNOME on Wayland refuses screenshot requests from background programs unless a
-system permission is loosened. Letting the desktop take the screenshot and
-reacting to the saved file needs no permission at all.
+```
+/usr/bin/python3 -m unittest discover -s tests -v
+```
 
 ## Ideas for later
 
-- Tray icon with the last few screenshots to re-copy
-- Auto-delete screenshots older than N days
-- Optional annotate step (arrows, blur) before copying
+- Pin items so they survive the limit of ten
+- Search box in the picker
+- Recognise password-manager copies and skip them

@@ -1,0 +1,616 @@
+#!/usr/bin/python3
+"""clipkeep - clipboard history and pasteable screenshots for Ubuntu.
+
+One background process does two jobs:
+
+  * remembers the last 10 things you copied (text and images) and shows them
+    in a picker so you can paste an older one again;
+  * watches the screenshots folder and puts each new screenshot on the
+    clipboard as both a file path (for terminals) and an image (for apps).
+
+Usage:
+  clipkeep --daemon     run in the background (what autostart runs)
+  clipkeep              open the history picker
+  clipkeep --list       print the history
+  clipkeep --pick N     put item N back on the clipboard
+  clipkeep --clear      forget everything
+  clipkeep --last       copy the most recent screenshot
+  clipkeep FILE         copy an image file
+
+History lives in memory only: nothing you copy is written to disk.
+"""
+
+import argparse
+import hashlib
+import os
+import shlex
+import subprocess
+import sys
+
+# Talk to the clipboard through XWayland: an X11 client may read and set the
+# clipboard without having a focused window, which a native Wayland client may
+# not. The compositor mirrors it to and from Wayland apps.
+if os.environ.get("DISPLAY"):
+    os.environ["GDK_BACKEND"] = "x11"
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+
+APP_NAME = "clipkeep"
+APP_ID = "com.github.takunda_chidanika.clipkeep"
+MAX_ITEMS = 10
+MAX_TEXT_BYTES = 1_000_000
+MAX_IMAGE_BYTES = 20_000_000
+IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
+PNG_END = b"IEND\xaeB`\x82"
+DEFAULT_DIR = os.path.join(
+    GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES)
+    or os.path.expanduser("~/Pictures"),
+    "Screenshots",
+)
+SETTLE_MS = 400  # let the desktop finish writing and do its own copy first
+DEBUG = bool(os.environ.get("CLIPKEEP_DEBUG"))
+
+
+def debug(*parts):
+    if DEBUG:
+        print(f"[{APP_NAME}]", *parts, file=sys.stderr, flush=True)
+
+
+# --------------------------------------------------------------------------
+# History (no GTK in here, so it can be tested without a display)
+# --------------------------------------------------------------------------
+
+class Item:
+    """One remembered clipboard entry: a piece of text or an image."""
+
+    def __init__(self, text=None, image=None, mime="image/png", path=None):
+        self.text = text
+        self.image = image      # raw bytes, or None for a text item
+        self.mime = mime
+        self.path = path        # set for screenshots, so the path can be pasted
+
+    @property
+    def is_image(self):
+        return self.image is not None
+
+    @property
+    def key(self):
+        if self.is_image:
+            return ("image", hashlib.sha1(self.image).hexdigest())
+        return ("text", self.text)
+
+    def preview(self, width=70):
+        if self.is_image:
+            name = os.path.basename(self.path) if self.path else "image"
+            return f"[image] {name} ({len(self.image) // 1024} KB)"
+        line = " ".join(self.text.split())
+        return line if len(line) <= width else line[: width - 1] + "…"
+
+
+class History:
+    """The last `limit` copied items, newest first, without duplicates."""
+
+    def __init__(self, limit=MAX_ITEMS):
+        self.limit = limit
+        self.items = []
+
+    def __len__(self):
+        return len(self.items)
+
+    def add(self, item):
+        """Remember an item. Returns False if it is not worth keeping."""
+        if item.is_image:
+            if not item.image or len(item.image) > MAX_IMAGE_BYTES:
+                return False
+        else:
+            if not item.text or not item.text.strip():
+                return False
+            if len(item.text.encode("utf-8", "replace")) > MAX_TEXT_BYTES:
+                return False
+        key = item.key
+        for old in self.items:
+            if old.key == key:
+                # Copied again: move to the top, keep a known screenshot path.
+                item.path = item.path or old.path
+                self.items.remove(old)
+                break
+        self.items.insert(0, item)
+        del self.items[self.limit:]
+        return True
+
+    def promote(self, index):
+        """Move the item at `index` to the top and return it."""
+        item = self.items.pop(index)
+        self.items.insert(0, item)
+        return item
+
+    def remove(self, index):
+        del self.items[index]
+
+    def clear(self):
+        self.items.clear()
+
+
+# --------------------------------------------------------------------------
+# Files and clipboard helpers
+# --------------------------------------------------------------------------
+
+def notify(summary, body="", icon="edit-paste-symbolic"):
+    """Show a desktop notification; never fail the tool if this does not work."""
+    try:
+        Gio.Subprocess.new(
+            ["notify-send", "--app-name", APP_NAME, "--icon", icon,
+             "--expire-time", "3000", "--transient", summary, body],
+            Gio.SubprocessFlags.STDERR_SILENCE,
+        )
+    except GLib.Error:
+        pass
+
+
+def image_type(path):
+    return IMAGE_TYPES.get(os.path.splitext(path)[1].lower())
+
+
+def read_complete(path):
+    """Return the file's bytes, or None while it is still being written."""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return None
+    if not data:
+        return None
+    if image_type(path) == "image/png" and not data.endswith(PNG_END):
+        return None
+    return data
+
+
+def newest_image(directory):
+    try:
+        files = [os.path.join(directory, f) for f in os.listdir(directory)]
+    except OSError:
+        return None
+    files = [f for f in files if image_type(f) and os.path.isfile(f)]
+    return max(files, key=os.path.getmtime, default=None)
+
+
+def put_on_clipboard(clipboard, item, mode="both"):
+    """Offer an item on the clipboard. An image with a known path is offered
+    as both the image and the path, so each app takes the form it understands."""
+    if not item.is_image:
+        return clipboard.set_content(Gdk.ContentProvider.new_for_value(item.text))
+    providers = []
+    if mode in ("both", "image") or not item.path:
+        providers.append(
+            Gdk.ContentProvider.new_for_bytes(item.mime, GLib.Bytes.new(item.image)))
+    if item.path and mode in ("both", "path"):
+        # Quoted only when needed, so a path with spaces still pastes as one word.
+        providers.append(Gdk.ContentProvider.new_for_value(shlex.quote(item.path)))
+    return clipboard.set_content(Gdk.ContentProvider.new_union(providers))
+
+
+def copy_once(path, mode):
+    """Without a daemon: serve one image until another app copies something."""
+    data = read_complete(path)
+    if data is None:
+        sys.exit(f"{APP_NAME}: not a readable image: {path}")
+    Gtk.init()
+    display = Gdk.Display.get_default()
+    if display is None:
+        sys.exit(f"{APP_NAME}: no display available")
+    clipboard = display.get_clipboard()
+    put_on_clipboard(clipboard, Item(image=data, mime=image_type(path), path=path), mode)
+    loop = GLib.MainLoop()
+    clipboard.connect("changed", lambda cb: cb.is_local() or loop.quit())
+    loop.run()
+
+
+# --------------------------------------------------------------------------
+# Picker window
+# --------------------------------------------------------------------------
+
+CSS = """
+window.clipkeep { border-radius: 12px; }
+.clipkeep-title { font-weight: 600; opacity: 0.7; }
+.clipkeep-index { font-family: monospace; opacity: 0.55; min-width: 1.6em; }
+.clipkeep-hint  { font-size: 0.85em; opacity: 0.6; }
+"""
+
+
+class Picker(Gtk.Window):
+    """A small list of the remembered items. Enter or a digit picks one."""
+
+    def __init__(self, app):
+        super().__init__(application=app, title="Clipboard history",
+                         decorated=False, resizable=False, default_width=480)
+        self.app = app
+        self.add_css_class("clipkeep")
+        self.was_active = False
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
+                      margin_top=12, margin_bottom=12, margin_start=12, margin_end=12)
+        self.set_child(box)
+
+        title = Gtk.Label(label="Clipboard history", xalign=0)
+        title.add_css_class("clipkeep-title")
+        box.append(title)
+
+        self.listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.BROWSE)
+        self.listbox.add_css_class("boxed-list")
+        self.listbox.connect("row-activated", lambda _lb, row: self.pick(row.get_index()))
+        box.append(self.listbox)
+
+        self.empty = Gtk.Label(label="Nothing copied yet", margin_top=18, margin_bottom=18)
+        self.empty.add_css_class("dim-label")
+        box.append(self.empty)
+
+        footer = Gtk.Box(spacing=8)
+        hint = Gtk.Label(label="Enter or 1-9, 0: copy    Del: remove    Esc: close",
+                         xalign=0, hexpand=True)
+        hint.add_css_class("clipkeep-hint")
+        footer.append(hint)
+        clear = Gtk.Button(label="Clear all")
+        clear.connect("clicked", self.on_clear)
+        footer.append(clear)
+        box.append(footer)
+
+        keys = Gtk.EventControllerKey()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self.on_key)
+        self.add_controller(keys)
+        self.connect("notify::is-active", self.on_active)
+        self.rebuild()
+
+    def rebuild(self):
+        while (row := self.listbox.get_row_at_index(0)) is not None:
+            self.listbox.remove(row)
+        items = self.app.history.items
+        for n, item in enumerate(items):
+            self.listbox.append(self.make_row(n, item))
+        self.listbox.set_visible(bool(items))
+        self.empty.set_visible(not items)
+        first = self.listbox.get_row_at_index(0)
+        if first is not None:
+            self.listbox.select_row(first)
+            first.grab_focus()
+
+    def make_row(self, n, item):
+        row = Gtk.Box(spacing=10, margin_top=6, margin_bottom=6,
+                      margin_start=8, margin_end=8)
+        index = Gtk.Label(label=str((n + 1) % 10))
+        index.add_css_class("clipkeep-index")
+        row.append(index)
+        if item.is_image:
+            caption = item.preview()
+            try:
+                texture = Gdk.Texture.new_from_bytes(GLib.Bytes.new(item.image))
+                thumb = Gtk.Picture.new_for_paintable(texture)
+                thumb.set_size_request(96, 54)
+                thumb.set_can_shrink(True)
+                row.append(thumb)
+                name = os.path.basename(item.path) if item.path else "Image"
+                caption = f"{name}\n{texture.get_width()} x {texture.get_height()}"
+            except GLib.Error:
+                pass
+            label = Gtk.Label(label=caption, xalign=0, hexpand=True)
+        else:
+            label = Gtk.Label(label=item.preview(200), xalign=0, hexpand=True)
+        label.set_ellipsize(Pango.EllipsizeMode.END)
+        label.set_max_width_chars(52)
+        row.append(label)
+        return row
+
+    def selected_index(self):
+        row = self.listbox.get_selected_row()
+        return row.get_index() if row is not None else None
+
+    def pick(self, index):
+        if 0 <= index < len(self.app.history):
+            self.app.pick(index)
+        self.close()
+
+    def on_clear(self, _button):
+        self.app.history.clear()
+        self.rebuild()
+
+    def on_key(self, _ctl, keyval, _code, state):
+        if state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK):
+            return False
+        if keyval == Gdk.KEY_Escape:
+            self.close()
+            return True
+        digit = Gdk.keyval_to_unicode(keyval)
+        if ord("0") <= digit <= ord("9"):
+            self.pick((digit - ord("0") - 1) % 10)
+            return True
+        if keyval in (Gdk.KEY_Delete, Gdk.KEY_KP_Delete):
+            index = self.selected_index()
+            if index is not None:
+                self.app.history.remove(index)
+                self.rebuild()
+                row = self.listbox.get_row_at_index(min(index, len(self.app.history) - 1))
+                if row is not None:
+                    self.listbox.select_row(row)
+                    row.grab_focus()
+            return True
+        return False
+
+    def on_active(self, *_):
+        if self.is_active():
+            self.was_active = True
+        elif self.was_active:
+            self.close()  # clicked elsewhere
+
+    def present_focused(self):
+        """Show the window and ask for keyboard focus. A window opened by a
+        background process is normally refused focus, so tell the window
+        manager this is a fresh user action."""
+        try:
+            gi.require_version("GdkX11", "4.0")
+            from gi.repository import GdkX11
+            self.realize()
+            surface = self.get_surface()
+            if isinstance(surface, GdkX11.X11Surface):
+                surface.set_user_time(GdkX11.x11_get_server_time(surface))
+        except (ValueError, ImportError, GLib.Error) as err:
+            debug("could not set user time:", err)
+        self.present()
+        if DEBUG:
+            GLib.timeout_add(700, lambda: debug("picker active:", self.is_active()) and False)
+
+
+# --------------------------------------------------------------------------
+# Application (the background process)
+# --------------------------------------------------------------------------
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog=APP_NAME,
+        description="Clipboard history and pasteable screenshots.",
+        epilog="With no arguments, opens the history picker.",
+    )
+    parser.add_argument("file", nargs="?", help="copy this image file")
+    parser.add_argument("--daemon", "--watch", action="store_true", dest="daemon",
+                        help="run in the background: record history, watch screenshots")
+    parser.add_argument("--list", action="store_true", help="print the history")
+    parser.add_argument("--pick", type=int, metavar="N",
+                        help="put item N (1 = newest) back on the clipboard")
+    parser.add_argument("--clear", action="store_true", help="forget the history")
+    parser.add_argument("--last", action="store_true",
+                        help="copy the most recent screenshot")
+    parser.add_argument("--mode", choices=("both", "path", "image"), default="both",
+                        help="what a screenshot puts on the clipboard (default: both)")
+    parser.add_argument("--dir", default=DEFAULT_DIR,
+                        help=f"screenshots folder (default: {DEFAULT_DIR})")
+    parser.add_argument("--quiet", action="store_true", help="no notifications")
+    parser.add_argument("--foreground", action="store_true", help=argparse.SUPPRESS)
+    return parser
+
+
+class Clipkeep(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID,
+                         flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.history = History()
+        self.clipboard = None
+        self.monitor = None
+        self.picker = None
+        self.mode = "both"
+        self.quiet = False
+        self.pending = {}   # screenshot path -> attempts left
+        self.seen = set()   # screenshot paths already handled
+
+    # ---- start-up ---------------------------------------------------------
+
+    def start(self, args):
+        """First run in the background process: connect clipboard and folder."""
+        self.hold()
+        self.mode, self.quiet = args.mode, args.quiet
+        display = Gdk.Display.get_default()
+        self.clipboard = display.get_clipboard()
+        self.clipboard.connect("changed", self.on_clipboard_changed)
+
+        provider = Gtk.CssProvider()
+        provider.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        directory = os.path.abspath(args.dir)
+        os.makedirs(directory, exist_ok=True)
+        self.monitor = Gio.File.new_for_path(directory).monitor_directory(
+            Gio.FileMonitorFlags.WATCH_MOVES, None)
+        self.monitor.connect("changed", self.on_file_event)
+        debug("started; watching", directory)
+
+    # ---- commands (also arrive here from later `clipkeep ...` calls) -------
+
+    def do_command_line(self, cl):
+        try:
+            args = build_parser().parse_args(cl.get_arguments()[1:])
+        except SystemExit:
+            return 2
+        if self.clipboard is None:
+            self.start(args)
+            if args.daemon:
+                return 0
+        elif args.daemon:
+            cl.printerr_literal(f"{APP_NAME}: already running\n")
+            return 1
+
+        if args.list:
+            lines = [f"{n + 1:2}  {item.preview()}"
+                     for n, item in enumerate(self.history.items)]
+            cl.print_literal("\n".join(lines) + "\n" if lines else "(empty)\n")
+        elif args.clear:
+            self.history.clear()
+            self.refresh_picker()
+        elif args.pick is not None:
+            if not 1 <= args.pick <= len(self.history):
+                cl.printerr_literal(f"{APP_NAME}: no item {args.pick}\n")
+                return 1
+            self.pick(args.pick - 1)
+            if self.picker is not None:
+                self.picker.close()
+        elif args.file:
+            if not self.copy_file(args.file):
+                cl.printerr_literal(f"{APP_NAME}: not a readable image: {args.file}\n")
+                return 1
+        else:
+            self.show_picker()
+        return 0
+
+    def show_picker(self):
+        if self.picker is not None:
+            self.picker.close()
+        self.picker = Picker(self)
+        self.picker.connect("close-request", self.on_picker_closed)
+        self.picker.present_focused()
+
+    def on_picker_closed(self, window):
+        if self.picker is window:
+            self.picker = None
+        return False
+
+    def refresh_picker(self):
+        if self.picker is not None:
+            self.picker.rebuild()
+
+    def pick(self, index):
+        item = self.history.promote(index)
+        put_on_clipboard(self.clipboard, item, self.mode)
+        debug("picked:", item.preview())
+
+    def copy_file(self, path, announce=False):
+        data = read_complete(path)
+        if data is None:
+            return False
+        item = Item(image=data, mime=image_type(path), path=path)
+        if not self.history.add(item):
+            return False
+        put_on_clipboard(self.clipboard, item, self.mode)
+        self.refresh_picker()
+        debug("copied file:", path)
+        if announce and not self.quiet:
+            notify("Screenshot ready to paste", os.path.basename(path), path)
+        return True
+
+    # ---- recording what other apps copy -----------------------------------
+
+    def on_clipboard_changed(self, clipboard):
+        if clipboard.is_local():
+            return  # we put it there ourselves
+        formats = clipboard.get_formats()
+        mimes = formats.get_mime_types() or []
+        # Text wins when both are offered: office apps attach a rendered
+        # picture to every piece of copied text.
+        if formats.contain_gtype(str) or any(m.startswith("text/plain") for m in mimes):
+            clipboard.read_text_async(None, self.on_text_read)
+        elif "image/png" in mimes:
+            clipboard.read_async(["image/png"], GLib.PRIORITY_DEFAULT, None,
+                                 self.on_image_stream)
+
+    def on_text_read(self, clipboard, result):
+        try:
+            text = clipboard.read_text_finish(result)
+        except GLib.Error as err:
+            debug("text read failed:", err.message)
+            return
+        self.remember(Item(text=text))
+
+    def on_image_stream(self, clipboard, result):
+        try:
+            stream, mime = clipboard.read_finish(result)
+        except GLib.Error as err:
+            debug("image read failed:", err.message)
+            return
+        out = Gio.MemoryOutputStream.new_resizable()
+        flags = (Gio.OutputStreamSpliceFlags.CLOSE_SOURCE
+                 | Gio.OutputStreamSpliceFlags.CLOSE_TARGET)
+        out.splice_async(stream, flags, GLib.PRIORITY_DEFAULT, None,
+                         self.on_image_read, mime)
+
+    def on_image_read(self, out, result, mime):
+        try:
+            out.splice_finish(result)
+        except GLib.Error as err:
+            debug("image read failed:", err.message)
+            return
+        self.remember(Item(image=out.steal_as_bytes().get_data(), mime=mime))
+
+    def remember(self, item):
+        if self.history.add(item):
+            debug(f"remembered ({len(self.history)}):", item.preview())
+            self.refresh_picker()
+
+    # ---- screenshots -------------------------------------------------------
+
+    def on_file_event(self, _monitor, file, other, event):
+        if event == Gio.FileMonitorEvent.RENAMED and other is not None:
+            file = other
+        elif event not in (Gio.FileMonitorEvent.CREATED, Gio.FileMonitorEvent.MOVED_IN,
+                           Gio.FileMonitorEvent.CHANGES_DONE_HINT):
+            return
+        path = file.get_path()
+        if not path or not image_type(path) or path in self.seen or path in self.pending:
+            return
+        self.pending[path] = 15
+        GLib.timeout_add(SETTLE_MS, self.try_screenshot, path)
+
+    def try_screenshot(self, path):
+        if read_complete(path) is None:
+            self.pending[path] -= 1
+            if self.pending[path] > 0:
+                return True  # still being written: try again shortly
+            self.pending.pop(path, None)
+            return False
+        self.pending.pop(path, None)
+        self.seen.add(path)
+        self.copy_file(path, announce=True)
+        return False
+
+
+# --------------------------------------------------------------------------
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    argv = [sys.argv[0]] + sys.argv[1:]
+
+    if args.last or args.file:
+        path = newest_image(args.dir) if args.last else args.file
+        if not path:
+            sys.exit(f"{APP_NAME}: no screenshots in {args.dir}")
+        path = os.path.abspath(path)
+        if not os.path.isfile(path) or not image_type(path):
+            sys.exit(f"{APP_NAME}: not an image file: {path}")
+        if args.foreground:
+            copy_once(path, args.mode)
+            return 0
+        argv = [sys.argv[0], path]
+
+    app = Clipkeep()
+    app.register(None)
+    if app.get_is_remote() or args.daemon or not (
+            args.last or args.file or args.list or args.clear or args.pick is not None):
+        # A daemon is running (hand the request to it), or we become it.
+        return app.run(argv)
+
+    # No daemon running.
+    if args.last or args.file:
+        print(path)
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--foreground",
+             "--mode", args.mode, path],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+        return 0
+    sys.exit(f"{APP_NAME}: not running. Start it with: {APP_NAME} --daemon")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
